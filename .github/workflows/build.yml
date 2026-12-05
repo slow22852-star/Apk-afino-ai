@@ -7,7 +7,7 @@ permissions:
   contents: write
 env:
   # ВПИШИ СЮДА АДРЕС СВОЕГО САЙТА (поддомен или http://IP:порт)
-  APP_URL: "https://afinoai.freesrv.com/"
+  APP_URL: "https://afinoai.freesrv.com"
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -22,7 +22,7 @@ jobs:
           gradle-version: 8.7
       - name: Generate Android project
         run: |
-          mkdir -p app/src/main/java/com/afinoai/app app/src/main/res/values app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26
+          mkdir -p app/src/main/java/com/afinoai/app app/src/main/res/values app/src/main/res/xml app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
@@ -37,7 +37,7 @@ jobs:
           android {
             namespace 'com.afinoai.app'
             compileSdk 34
-            defaultConfig { applicationId 'com.afinoai.app'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+            defaultConfig { applicationId 'com.afinoai.app'; minSdk 26; targetSdk 34; versionCode 2; versionName '1.1' }
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -49,31 +49,92 @@ jobs:
               <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize" android:windowSoftInputMode="adjustResize">
                 <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
               </activity>
+              <service android:name=".AgentService" android:exported="true" android:label="AfinoAi" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/agent_config"/>
+              </service>
             </application>
           </manifest>
           EOF
+          cat > app/src/main/res/xml/agent_config.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+            android:accessibilityEventTypes="typeWindowStateChanged"
+            android:accessibilityFeedbackType="feedbackGeneric"
+            android:canRetrieveWindowContent="true"
+            android:canPerformGestures="true"
+            android:canTakeScreenshot="true"
+            android:notificationTimeout="100"
+            android:description="@string/agent_desc"/>
+          EOF
           cat > app/src/main/java/com/afinoai/app/MainActivity.java <<'EOF'
           package com.afinoai.app;
+          import android.Manifest;
           import android.app.Activity;
           import android.content.Intent;
+          import android.content.pm.PackageManager;
           import android.graphics.Color;
           import android.net.Uri;
+          import android.os.Build;
           import android.os.Bundle;
-          import android.Manifest;
-          import android.content.pm.PackageManager;
+          import android.provider.Settings;
           import android.webkit.*;
+
           public class MainActivity extends Activity {
-            WebView w; ValueCallback<Uri[]> cb;
+            static MainActivity inst;
+            WebView w;
+            ValueCallback<Uri[]> cb;
+            volatile String cur = "";
+
+            boolean mine(String u) {
+              try { return u != null && Uri.parse(u).getHost() != null && Uri.parse(u).getHost().equals(Uri.parse(getString(R.string.app_url)).getHost()); } catch (Exception e) { return false; }
+            }
+
+            class Bridge {
+              @JavascriptInterface public String status() {
+                if (!mine(cur)) return "off";
+                if (Build.VERSION.SDK_INT < 30) return "unsupported";
+                return AgentService.instance == null ? "off" : "on";
+              }
+              @JavascriptInterface public void settings() {
+                if (!mine(cur)) return;
+                runOnUiThread(new Runnable() { public void run() { startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); }});
+              }
+              @JavascriptInterface public void run(String task, String tk, String base) {
+                if (!mine(cur)) return;
+                Agent.start(task, tk, base);
+              }
+              @JavascriptInterface public void stop() { Agent.running = false; }
+            }
+
+            static void deliver(final String text) {
+              final MainActivity a = inst;
+              if (a == null) return;
+              a.runOnUiThread(new Runnable() { public void run() {
+                a.w.evaluateJavascript("window.afinoAgentDone&&window.afinoAgentDone(" + org.json.JSONObject.quote(text) + ")", null);
+              }});
+            }
+
             @Override protected void onCreate(Bundle b) {
               super.onCreate(b);
+              inst = this;
               getWindow().setStatusBarColor(Color.BLACK);
               getWindow().setNavigationBarColor(Color.BLACK);
               w = new WebView(this); w.setBackgroundColor(Color.BLACK); setContentView(w);
               WebSettings s = w.getSettings();
               s.setJavaScriptEnabled(true); s.setDomStorageEnabled(true); s.setAllowFileAccess(false);
-              w.setWebViewClient(new WebViewClient());
+              w.addJavascriptInterface(new Bridge(), "AfinoNative");
+              w.setWebViewClient(new WebViewClient() {
+                @Override public void onPageStarted(WebView v, String u, android.graphics.Bitmap f) { cur = u; }
+                @Override public void onPageFinished(WebView v, String u) { cur = u; }
+                @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                  String u = r.getUrl().toString();
+                  if (mine(u)) return false;
+                  try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(u))); } catch (Exception e) {}
+                  return true;
+                }
+              });
               w.setWebChromeClient(new WebChromeClient() {
-                @Override public void onPermissionRequest(final PermissionRequest r) { runOnUiThread(() -> r.grant(r.getResources())); }
+                @Override public void onPermissionRequest(final PermissionRequest r) { runOnUiThread(new Runnable() { public void run() { if (mine(cur)) r.grant(r.getResources()); else r.deny(); }}); }
                 @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> c, FileChooserParams p) {
                   if (cb != null) cb.onReceiveValue(null);
                   cb = c;
@@ -84,18 +145,244 @@ jobs:
               if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 2);
               w.loadUrl(getString(R.string.app_url));
             }
+
             @Override protected void onActivityResult(int r, int c, Intent d) {
               if (r == 1 && cb != null) { cb.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(c, d)); cb = null; }
             }
             @Override public void onBackPressed() { if (w.canGoBack()) w.goBack(); else super.onBackPressed(); }
           }
           EOF
-          cat > app/src/main/res/values/strings.xml <<EOF
-          <resources><string name="app_url">$APP_URL</string></resources>
+          cat > app/src/main/java/com/afinoai/app/AgentService.java <<'EOF'
+          package com.afinoai.app;
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.content.Intent;
+          import android.graphics.Bitmap;
+          import android.graphics.Path;
+          import android.graphics.PorterDuff;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.util.Base64;
+          import android.view.Display;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import java.io.ByteArrayOutputStream;
+          import java.util.concurrent.CountDownLatch;
+          import java.util.concurrent.TimeUnit;
+
+          public class AgentService extends AccessibilityService {
+            static volatile AgentService instance;
+            Handler ui = new Handler(Looper.getMainLooper());
+            LinearLayout overlay;
+            TextView status;
+            Button btn;
+
+            @Override public void onServiceConnected() { instance = this; }
+            @Override public void onAccessibilityEvent(AccessibilityEvent e) {}
+            @Override public void onInterrupt() {}
+            @Override public boolean onUnbind(Intent i) { instance = null; Agent.running = false; hideOverlay(); return super.onUnbind(i); }
+
+            void showOverlay(final String text, final boolean finished) {
+              ui.post(new Runnable() { public void run() {
+                try {
+                  WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  if (overlay == null) {
+                    overlay = new LinearLayout(AgentService.this);
+                    overlay.setOrientation(LinearLayout.HORIZONTAL);
+                    overlay.setGravity(Gravity.CENTER_VERTICAL);
+                    overlay.setPadding(32, 16, 16, 16);
+                    GradientDrawable bg = new GradientDrawable();
+                    bg.setColor(0xF0000000); bg.setStroke(3, 0xFFF2B84B); bg.setCornerRadius(48);
+                    overlay.setBackground(bg);
+                    status = new TextView(AgentService.this);
+                    status.setTextColor(0xFFFFFFFF); status.setTextSize(13); status.setMaxLines(4);
+                    overlay.addView(status, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    btn = new Button(AgentService.this);
+                    btn.setTextColor(0xFF000000);
+                    btn.getBackground().setColorFilter(0xFFF2B84B, PorterDuff.Mode.SRC_ATOP);
+                    btn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+                      if (Agent.running) { Agent.running = false; } else { hideOverlay(); openApp(); }
+                    }});
+                    overlay.addView(btn);
+                    WindowManager.LayoutParams p = new WindowManager.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                      -3);
+                    p.gravity = Gravity.TOP; p.y = 120; p.x = 0;
+                    wm.addView(overlay, p);
+                  }
+                  status.setText("AfinoAi: " + text);
+                  btn.setText(finished ? "Открыть" : "Стоп");
+                  overlay.setVisibility(View.VISIBLE);
+                } catch (Exception e) {}
+              }});
+            }
+
+            void setOverlayVisible(final boolean v) {
+              ui.post(new Runnable() { public void run() { if (overlay != null) overlay.setVisibility(v ? View.VISIBLE : View.INVISIBLE); }});
+            }
+
+            void hideOverlay() {
+              ui.post(new Runnable() { public void run() {
+                try { if (overlay != null) { ((WindowManager) getSystemService(WINDOW_SERVICE)).removeView(overlay); overlay = null; } } catch (Exception e) {}
+              }});
+            }
+
+            void openApp() {
+              try {
+                Intent i = new Intent(this, MainActivity.class);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                startActivity(i);
+              } catch (Exception e) {}
+            }
+
+            String[] shot() {
+              if (Build.VERSION.SDK_INT < 30) return null;
+              final CountDownLatch l = new CountDownLatch(1);
+              final String[] out = new String[3];
+              takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
+                @Override public void onSuccess(ScreenshotResult r) {
+                  try {
+                    Bitmap hw = Bitmap.wrapHardwareBuffer(r.getHardwareBuffer(), r.getColorSpace());
+                    Bitmap b = hw.copy(Bitmap.Config.ARGB_8888, false);
+                    r.getHardwareBuffer().close();
+                    int w = b.getWidth(), h = b.getHeight();
+                    float s = Math.min(1f, 900f / Math.max(w, h));
+                    Bitmap sc = Bitmap.createScaledBitmap(b, Math.round(w * s), Math.round(h * s), true);
+                    ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                    sc.compress(Bitmap.CompressFormat.JPEG, 60, bo);
+                    out[0] = Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP);
+                    out[1] = String.valueOf(w); out[2] = String.valueOf(h);
+                  } catch (Exception e) {}
+                  l.countDown();
+                }
+                @Override public void onFailure(int code) { l.countDown(); }
+              });
+              try { l.await(8, TimeUnit.SECONDS); } catch (Exception e) {}
+              return out[0] == null ? null : out;
+            }
+
+            boolean gesture(Path p, long dur) {
+              final CountDownLatch l = new CountDownLatch(1);
+              final boolean[] ok = {false};
+              GestureDescription g = new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(p, 0, dur)).build();
+              dispatchGesture(g, new GestureResultCallback() {
+                @Override public void onCompleted(GestureDescription d) { ok[0] = true; l.countDown(); }
+                @Override public void onCancelled(GestureDescription d) { l.countDown(); }
+              }, null);
+              try { l.await(5, TimeUnit.SECONDS); } catch (Exception e) {}
+              return ok[0];
+            }
+
+            boolean tap(float x, float y) { Path p = new Path(); p.moveTo(x, y); return gesture(p, 60); }
+            boolean swipe(float a, float b, float c, float d) { Path p = new Path(); p.moveTo(a, b); p.lineTo(c, d); return gesture(p, 350); }
+
+            String type(String text) {
+              AccessibilityNodeInfo root = getRootInActiveWindow();
+              AccessibilityNodeInfo n = root == null ? null : root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+              if (n == null) return "нет активного поля ввода, сначала нажми на поле";
+              if (n.isPassword()) return "это поле пароля, ввод запрещён";
+              Bundle a = new Bundle();
+              a.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+              return n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, a) ? null : "не удалось ввести текст";
+            }
+          }
+          EOF
+          cat > app/src/main/java/com/afinoai/app/Agent.java <<'EOF'
+          package com.afinoai.app;
+          import android.accessibilityservice.AccessibilityService;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class Agent {
+            static volatile boolean running = false;
+
+            static void start(final String task, final String tk, final String base) {
+              final AgentService s = AgentService.instance;
+              if (running) return;
+              if (s == null) { MainActivity.deliver("Служба доступа выключена. Включи AfinoAi в специальных возможностях."); return; }
+              running = true;
+              new Thread(new Runnable() { public void run() { loop(s, task, tk, base); } }).start();
+            }
+
+            static void loop(AgentService s, String task, String tk, String base) {
+              String result = "Остановлено.";
+              List<String> hist = new ArrayList<String>();
+              try {
+                s.showOverlay("запускаю…", false);
+                s.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME);
+                Thread.sleep(1200);
+                int step = 0;
+                while (running) {
+                  if (++step > 20) { result = "Достигнут лимит шагов, задача могла выполниться не полностью."; break; }
+                  s.setOverlayVisible(false);
+                  Thread.sleep(250);
+                  String[] sh = s.shot();
+                  s.setOverlayVisible(true);
+                  if (sh == null) { result = "Не удалось сделать снимок экрана (нужен Android 11 или новее)."; break; }
+                  JSONObject req = new JSONObject();
+                  req.put("task", task);
+                  req.put("image", "data:image/jpeg;base64," + sh[0]);
+                  req.put("history", new JSONArray(hist.subList(Math.max(0, hist.size() - 8), hist.size())));
+                  JSONObject r = post(base + "/api/agent", tk, req);
+                  if (r.has("error")) { result = r.getString("error"); break; }
+                  String a = r.optString("action", "");
+                  String why = r.optString("why", "");
+                  s.showOverlay("шаг " + step + ": " + (why.length() > 0 ? why : a), false);
+                  float W = Float.parseFloat(sh[1]), H = Float.parseFloat(sh[2]);
+                  hist.add(r.toString());
+                  if (a.equals("done")) { result = r.optString("text", "Готово."); break; }
+                  if (a.equals("tap")) s.tap((float) r.optDouble("x") * W, (float) r.optDouble("y") * H);
+                  else if (a.equals("swipe")) s.swipe((float) r.optDouble("x1") * W, (float) r.optDouble("y1") * H, (float) r.optDouble("x2") * W, (float) r.optDouble("y2") * H);
+                  else if (a.equals("type")) { String err = s.type(r.optString("text", "")); if (err != null) hist.add("ошибка: " + err); }
+                  else if (a.equals("back")) s.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
+                  else if (a.equals("home")) s.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME);
+                  Thread.sleep(1300);
+                }
+              } catch (Exception e) { result = "Ошибка: " + e.getMessage(); }
+              running = false;
+              s.showOverlay(result, true);
+              MainActivity.deliver(result);
+              s.openApp();
+            }
+
+            static JSONObject post(String url, String tk, JSONObject body) throws Exception {
+              HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+              c.setRequestMethod("POST"); c.setConnectTimeout(15000); c.setReadTimeout(90000); c.setDoOutput(true);
+              c.setRequestProperty("Content-Type", "application/json");
+              c.setRequestProperty("Authorization", "Bearer " + tk);
+              OutputStream o = c.getOutputStream(); o.write(body.toString().getBytes("UTF-8")); o.close();
+              InputStream in = c.getResponseCode() < 400 ? c.getInputStream() : c.getErrorStream();
+              ByteArrayOutputStream bo = new ByteArrayOutputStream();
+              byte[] buf = new byte[8192]; int n;
+              while (in != null && (n = in.read(buf)) > 0) bo.write(buf, 0, n);
+              try { return new JSONObject(bo.toString("UTF-8")); }
+              catch (Exception e) { JSONObject j = new JSONObject(); j.put("error", "Ошибка сервера " + c.getResponseCode()); return j; }
+            }
+          }
           EOF
           cat > app/src/main/res/values/styles.xml <<'EOF'
           <resources>
             <color name="black">#000000</color>
+            <string name="agent_desc">Позволяет AfinoAi выполнять твои задачи на экране телефона: нажимать, листать и вводить текст. Работает только когда ты сам запустишь задачу.</string>
             <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
               <item name="android:windowBackground">#000000</item>
             </style>
@@ -112,6 +399,9 @@ jobs:
             <path android:pathData="M54,28 L76.5,41 L76.5,67 L54,80 L31.5,67 L31.5,41 Z" android:strokeColor="#F2B84B" android:strokeWidth="4" android:strokeLineJoin="round" android:fillColor="#00000000"/>
             <path android:pathData="M44,62 L54,40 L64,62 M48,56 L60,56" android:strokeColor="#F2B84B" android:strokeWidth="4" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000"/>
           </vector>
+          EOF
+          cat > app/src/main/res/values/strings.xml <<EOF
+          <resources><string name="app_url">$APP_URL</string></resources>
           EOF
       - name: Build
         run: gradle assembleDebug --no-daemon
