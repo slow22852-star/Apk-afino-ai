@@ -45,6 +45,7 @@ jobs:
             <uses-permission android:name="android.permission.INTERNET"/>
             <uses-permission android:name="android.permission.RECORD_AUDIO"/>
             <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+            <queries><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
             <application android:label="AfinoAi" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:usesCleartextTraffic="true" android:theme="@style/AppTheme">
               <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize" android:windowSoftInputMode="adjustResize">
                 <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
@@ -104,6 +105,31 @@ jobs:
                 Agent.start(task, tk, base);
               }
               @JavascriptInterface public void stop() { Agent.running = false; }
+              @JavascriptInterface public boolean mic() { return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED; }
+              @JavascriptInterface public void askMic() {
+                if (!mine(cur)) return;
+                runOnUiThread(new Runnable() { public void run() { requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 2); }});
+              }
+              @JavascriptInterface public void saveFile(String name, String b64, String mime) {
+                if (!mine(cur)) return;
+                try {
+                  String fn = name.replaceAll("[^\\p{L}\\p{N}._ -]", "_");
+                  byte[] data = android.util.Base64.decode(b64, android.util.Base64.DEFAULT);
+                  if (Build.VERSION.SDK_INT < 29) { toast("Для сохранения файлов нужен Android 10 или новее"); return; }
+                  android.content.ContentValues v = new android.content.ContentValues();
+                  v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, fn);
+                  v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime);
+                  v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/AfinoAi");
+                  Uri u = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                  java.io.OutputStream o = getContentResolver().openOutputStream(u);
+                  o.write(data); o.close();
+                  toast("Сохранено в Загрузки/AfinoAi: " + fn);
+                } catch (Exception e) { toast("Не удалось сохранить файл"); }
+              }
+            }
+
+            void toast(final String t) {
+              runOnUiThread(new Runnable() { public void run() { android.widget.Toast.makeText(MainActivity.this, t, android.widget.Toast.LENGTH_LONG).show(); }});
             }
 
             static void deliver(final String text) {
@@ -157,7 +183,10 @@ jobs:
           import android.accessibilityservice.AccessibilityService;
           import android.accessibilityservice.GestureDescription;
           import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
           import android.graphics.Bitmap;
+          import android.graphics.Rect;
           import android.graphics.Path;
           import android.graphics.PorterDuff;
           import android.graphics.drawable.GradientDrawable;
@@ -177,12 +206,15 @@ jobs:
           import android.widget.LinearLayout;
           import android.widget.TextView;
           import java.io.ByteArrayOutputStream;
+          import java.util.ArrayList;
+          import java.util.List;
           import java.util.concurrent.CountDownLatch;
           import java.util.concurrent.TimeUnit;
 
           public class AgentService extends AccessibilityService {
             static volatile AgentService instance;
             Handler ui = new Handler(Looper.getMainLooper());
+            final List<float[]> elems = new ArrayList<float[]>();
             LinearLayout overlay;
             TextView status;
             Button btn;
@@ -245,6 +277,54 @@ jobs:
                 i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
                 startActivity(i);
               } catch (Exception e) {}
+            }
+
+            String dump() {
+              elems.clear();
+              StringBuilder sb = new StringBuilder();
+              try { AccessibilityNodeInfo root = getRootInActiveWindow(); if (root != null) walk(root, sb, 0); } catch (Exception e) {}
+              return sb.toString();
+            }
+
+            void walk(AccessibilityNodeInfo n, StringBuilder sb, int depth) {
+              if (n == null || elems.size() >= 70 || depth > 40) return;
+              if (n.isVisibleToUser()) {
+                String ts = n.getText() == null ? "" : n.getText().toString();
+                String ds = n.getContentDescription() == null ? "" : n.getContentDescription().toString();
+                if (ts.length() > 60) ts = ts.substring(0, 60);
+                if (ds.length() > 60) ds = ds.substring(0, 60);
+                boolean useful = n.isClickable() || n.isEditable() || ts.length() > 0 || ds.length() > 0;
+                Rect r = new Rect();
+                n.getBoundsInScreen(r);
+                if (useful && r.width() > 0 && r.height() > 0) {
+                  elems.add(new float[]{r.centerX(), r.centerY()});
+                  sb.append(elems.size() - 1).append(": ").append(ts).append(ts.length() > 0 && ds.length() > 0 ? " / " : "").append(ds)
+                    .append(n.isClickable() ? " [клик]" : "").append(n.isEditable() ? " [ввод]" : "").append("\n");
+                }
+              }
+              for (int i = 0; i < n.getChildCount(); i++) walk(n.getChild(i), sb, depth + 1);
+            }
+
+            String launch(String name) {
+              try {
+                PackageManager pm = getPackageManager();
+                Intent q = new Intent(Intent.ACTION_MAIN);
+                q.addCategory(Intent.CATEGORY_LAUNCHER);
+                List<ResolveInfo> l = pm.queryIntentActivities(q, 0);
+                String want = name.toLowerCase().trim();
+                ResolveInfo best = null;
+                for (ResolveInfo ri : l) {
+                  String lab = ri.loadLabel(pm).toString().toLowerCase();
+                  if (lab.equals(want)) { best = ri; break; }
+                  if (best == null && lab.length() > 1 && (lab.contains(want) || want.contains(lab))) best = ri;
+                }
+                if (best == null) return "приложение не найдено: " + name;
+                Intent li = pm.getLaunchIntentForPackage(best.activityInfo.packageName);
+                if (li == null) return "приложение нельзя открыть";
+                li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(li);
+                return null;
+              } catch (Exception e) { return "не удалось открыть приложение"; }
             }
 
             String[] shot() {
@@ -329,7 +409,7 @@ jobs:
               try {
                 s.showOverlay("запускаю…", false);
                 s.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME);
-                Thread.sleep(1200);
+                Thread.sleep(1500);
                 int step = 0;
                 while (running) {
                   if (++step > 20) { result = "Достигнут лимит шагов, задача могла выполниться не полностью."; break; }
@@ -338,8 +418,10 @@ jobs:
                   String[] sh = s.shot();
                   s.setOverlayVisible(true);
                   if (sh == null) { result = "Не удалось сделать снимок экрана (нужен Android 11 или новее)."; break; }
+                  String ui = s.dump();
                   JSONObject req = new JSONObject();
                   req.put("task", task);
+                  req.put("ui", ui);
                   req.put("image", "data:image/jpeg;base64," + sh[0]);
                   req.put("history", new JSONArray(hist.subList(Math.max(0, hist.size() - 8), hist.size())));
                   JSONObject r = post(base + "/api/agent", tk, req);
@@ -350,7 +432,9 @@ jobs:
                   float W = Float.parseFloat(sh[1]), H = Float.parseFloat(sh[2]);
                   hist.add(r.toString());
                   if (a.equals("done")) { result = r.optString("text", "Готово."); break; }
-                  if (a.equals("tap")) s.tap((float) r.optDouble("x") * W, (float) r.optDouble("y") * H);
+                  if (a.equals("open_app")) { String err = s.launch(r.optString("text", "")); if (err != null) hist.add("ошибка: " + err); }
+                  else if (a.equals("click")) { int id = r.optInt("id", -1); if (id >= 0 && id < s.elems.size()) s.tap(s.elems.get(id)[0], s.elems.get(id)[1]); else hist.add("ошибка: нет элемента с таким id"); }
+                  else if (a.equals("tap")) s.tap((float) r.optDouble("x") * W, (float) r.optDouble("y") * H);
                   else if (a.equals("swipe")) s.swipe((float) r.optDouble("x1") * W, (float) r.optDouble("y1") * H, (float) r.optDouble("x2") * W, (float) r.optDouble("y2") * H);
                   else if (a.equals("type")) { String err = s.type(r.optString("text", "")); if (err != null) hist.add("ошибка: " + err); }
                   else if (a.equals("back")) s.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
